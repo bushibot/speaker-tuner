@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Speaker Tuner: see, test and time-align your speakers on Linux (PipeWire).
+
+Single file. Needs Python 3, GTK 3 with cairo, PipeWire + WirePlumber 0.5+, pactl/paplay.
+espeak-ng is optional (it says each speaker's name).
+"""
+import argparse, array, glob, json, math, os, random, re, shutil, struct, subprocess
+import sys, tempfile, threading, time, wave
+
+APP = "speaker-tuner"
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), APP)
+SETTINGS, GRAPH = os.path.join(CONF, "settings.json"), os.path.join(CONF, "tuned.conf")
+UNIT = os.path.expanduser("~/.config/systemd/user/speaker-tuner.service")
+NODE = "speaker_tuner"
+SPEED = 343.0                       # metres per second, air at about 20 C
+DMIN, DMAX, DDEF = 0.3, 15.0, 2.5   # metres
+TMIN, TMAX = -12.0, 0.0             # dB; cut only, so tuning can never clip
+RATE = 48000
+
+# Pulse name: (PipeWire name, label, spoken name, angle in degrees, 0 = front, clockwise)
+SPK = {
+    "mono": ("MONO", "Mono", "Mono", 0),
+    "front-left": ("FL", "Front left", "Front left", -30),
+    "front-right": ("FR", "Front right", "Front right", 30),
+    "front-center": ("FC", "Center", "Center", 0),
+    "lfe": ("LFE", "Subwoofer", "Subwoofer", 58),
+    "rear-left": ("RL", "Rear left", "Rear left", -120),
+    "rear-right": ("RR", "Rear right", "Rear right", 120),
+    "rear-center": ("RC", "Rear center", "Rear center", 180),
+    "side-left": ("SL", "Side left", "Side left", -90),
+    "side-right": ("SR", "Side right", "Side right", 90),
+    "front-left-of-center": ("FLC", "Front left center", "Front left of center", -15),
+    "front-right-of-center": ("FRC", "Front right center", "Front right of center", 15),
+}
+ORDER = ["mono", "front-left", "front-left-of-center", "front-center", "front-right-of-center",
+         "front-right", "side-left", "side-right", "rear-left", "rear-center", "rear-right", "lfe"]
+LAYOUT = {1: "Mono", 2: "Stereo 2.0", 3: "3 channels", 4: "Quad 4.0", 5: "Surround 5.0",
+          6: "Surround 5.1", 7: "Surround 6.1", 8: "Surround 7.1"}
+
+
+def run(*a):
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+    env["LC_ALL"] = "C.UTF-8"
+    return subprocess.run(a, capture_output=True, text=True, env=env, timeout=20)
+
+
+def pactl_json(what):
+    r = run("pactl", "-f", "json", "list", what)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return []
+
+
+def layout_name(chans):
+    n = len(chans)
+    if n == 3 and "lfe" in chans:
+        return "Stereo 2.1"
+    if n == 5 and "lfe" in chans:
+        return "Surround 4.1"
+    return LAYOUT.get(n, "%d channels" % n)
+
+
+def hdmi_info(props):
+    """What the connected screen or receiver says it accepts (HDMI/DisplayPort only)."""
+    card = props.get("alsa.card")
+    if card is None or "hdmi" not in props.get("node.name", "") + props.get("device.profile.name", ""):
+        return {}
+    for path in sorted(glob.glob("/proc/asound/card%s/eld*" % card)):
+        try:
+            t = dict(re.findall(r"^(\S+)\s+(.*)$", open(path).read(), re.M))
+        except OSError:
+            continue
+        if t.get("monitor_present") != "1" or t.get("eld_valid") != "1":
+            continue
+        kinds, pcm = [], 0
+        for i in range(int(t.get("sad_count", 0))):
+            k = re.sub(r"^\[\w+\]\s*", "", t.get("sad%d_coding_type" % i, ""))
+            m = re.search(r"\((.*)\)", k)
+            k = m[1] if m and "Dolby" in m[1] else k.split("/")[0]
+            if k == "LPCM":
+                pcm = max(pcm, int(t.get("sad%d_channels" % i, 0)))
+            elif k and k not in kinds and "DSD" not in k:
+                kinds.append(k)
+        return {"name": t.get("monitor_name", ""), "pcm": pcm, "formats": kinds}
+    return {}
+
+
+class Audio:
+    """Everything that talks to PipeWire."""
+
+    def __init__(self, forced=None):
+        self.forced = forced
+        self.refresh()
+
+    def refresh(self):
+        sinks = {s["name"]: s for s in pactl_json("sinks")}
+        want = self.forced or run("pactl", "get-default-sink").stdout.strip()
+        self.sink = sinks.get(want)
+        if self.sink is None or want == NODE:
+            real = [s for n, s in sinks.items() if n != NODE]
+            self.sink = real[0] if real else None
+        self.raw = self.sink["channel_map"].split(",") if self.sink else []
+        self.chans = sorted(self.raw, key=lambda c: ORDER.index(c) if c in ORDER else 99)
+        self.props = (self.sink or {}).get("properties", {})
+        self.hdmi = hdmi_info(self.props)
+
+    @property
+    def name(self):
+        return self.sink["name"] if self.sink else ""
+
+    def volume(self):
+        v = [x.get("value_percent", "") for x in self.sink.get("volume", {}).values()]
+        return ("muted" if self.sink.get("mute") else v[0].strip()) if v else "?"
+
+    def formats(self):
+        """Output formats this device offers, as (profile name, description), and the active one."""
+        dev = self.props.get("device.name")
+        for c in pactl_json("cards"):
+            if c["name"] == dev:
+                p = [(n, x) for n, x in c["profiles"].items()
+                     if n.startswith("output:") and "+input" not in n and x.get("sinks", 0) == 1
+                     and x.get("available", True) not in (False, "no")]
+                return dev, [(n, x["description"]) for n, x in p], c.get("active_profile")
+        return dev, [], None
+
+    def next_format(self):
+        dev, items, cur = self.formats()
+        names = [n for n, _ in items]
+        if self.forced or len(names) < 2:
+            return False
+        run("pactl", "set-card-profile", dev, names[(names.index(cur) + 1) % len(names) if cur in names else 0])
+        time.sleep(1.2)
+        self.refresh()
+        return True
+
+
+class Tuning:
+    """Per-speaker distance and trim, saved per output, applied by a small PipeWire filter."""
+
+    def __init__(self, audio):
+        self.audio = audio
+        try:
+            self.data = json.load(open(SETTINGS))
+        except (OSError, ValueError):
+            self.data = {}
+        self.data.setdefault("unit", "m")
+        self.data.setdefault("outputs", {})
+
+    def entry(self):
+        e = self.data["outputs"].setdefault(self.audio.name, {})
+        for c in self.audio.chans:
+            e.setdefault(c, {"distance": DDEF, "trim": 0.0})
+        return e
+
+    def distance(self, c): return self.entry()[c]["distance"]
+    def trim(self, c): return self.entry()[c]["trim"]
+
+    def delay(self, c):
+        """Seconds to hold this speaker back so it lands with the farthest one."""
+        far = max(self.distance(x) for x in self.audio.chans)
+        return (far - self.distance(c)) / SPEED
+
+    def change(self, c, dist=0.0, trim=0.0):
+        e = self.entry()[c]
+        e["distance"] = round(min(DMAX, max(DMIN, e["distance"] + dist)), 4)
+        e["trim"] = round(min(TMAX, max(TMIN, e["trim"] + trim)), 1)
+
+    def reset(self):
+        self.data["outputs"].pop(self.audio.name, None)
+        self.entry()
+
+    def save(self):
+        os.makedirs(CONF, exist_ok=True)
+        with open(SETTINGS + ".new", "w") as f:
+            json.dump(self.data, f, indent=1)
+        os.replace(SETTINGS + ".new", SETTINGS)
+
+    def graph(self):
+        a = self.audio
+        pw = [SPK[c][0] if c in SPK else c.upper() for c in a.raw]
+        nodes = links = ""
+        for c, p in zip(a.raw, pw):
+            nodes += ('          { type = builtin name = delay_%s label = delay config = { "max-delay" = 0.1 }'
+                      ' control = { "Delay (s)" = %.6f } }\n' % (p, self.delay(c)))
+            nodes += ('          { type = builtin name = trim_%s label = linear'
+                      ' control = { "Mult" = %.5f "Add" = 0.0 } }\n' % (p, 10 ** (self.trim(c) / 20)))
+            links += '          { output = "delay_%s:Out" input = "trim_%s:In" }\n' % (p, p)
+        ins = " ".join('"delay_%s:In"' % p for p in pw)
+        outs = " ".join('"trim_%s:Out"' % p for p in pw)
+        pos = "audio.channels = %d\n        audio.position = [ %s ]" % (len(pw), " ".join(pw))
+        target = json.dumps(a.name)
+        return f"""# Written by {APP}. Edits are overwritten; use the app.
+context.properties = {{ log.level = 0 }}
+context.spa-libs = {{
+  audio.convert.* = audioconvert/libspa-audioconvert
+  support.*       = support/libspa-support
+}}
+context.modules = [
+  {{ name = libpipewire-module-rt args = {{ }} flags = [ ifexists nofail ] }}
+  {{ name = libpipewire-module-protocol-native }}
+  {{ name = libpipewire-module-client-node }}
+  {{ name = libpipewire-module-adapter }}
+  {{ name = libpipewire-module-filter-chain
+    args = {{
+      node.description = "Speaker Tuner"
+      media.name = "Speaker Tuner"
+      filter.graph = {{
+        nodes = [
+{nodes}        ]
+        links = [
+{links}        ]
+        inputs = [ {ins} ]
+        outputs = [ {outs} ]
+      }}
+      capture.props = {{
+        node.name = {NODE}
+        media.class = Audio/Sink
+        {pos}
+        priority.session = 0
+        filter.smart = true
+        filter.smart.name = {NODE}
+        filter.smart.target = {{ node.name = {target} }}
+      }}
+      playback.props = {{
+        node.name = {NODE}_output
+        node.passive = true
+        {pos}
+        target.object = {target}
+        node.dont-fallback = true
+      }}
+    }}
+  }}
+]
+"""
+
+    def active(self):
+        if run("systemctl", "--user", "is-active", APP).stdout.strip() != "active":
+            return False
+        try:
+            return 'target.object = %s\n' % json.dumps(self.audio.name) in open(GRAPH).read()
+        except OSError:
+            return False
+
+    def write(self):
+        os.makedirs(CONF, exist_ok=True)
+        with open(GRAPH, "w") as f:
+            f.write(self.graph())
+
+    def turn_on(self):
+        self.save()
+        self.write()
+        os.makedirs(os.path.dirname(UNIT), exist_ok=True)
+        with open(UNIT, "w") as f:
+            f.write("[Unit]\nDescription=Speaker Tuner (per-speaker delay and trim)\n"
+                    "After=pipewire.service wireplumber.service\nBindsTo=pipewire.service\n\n"
+                    "[Service]\nExecStart=%s -c %s\nRestart=on-failure\nRestartSec=2\n\n"
+                    "[Install]\nWantedBy=pipewire.service\n" % (shutil.which("pipewire") or "/usr/bin/pipewire", GRAPH))
+        run("systemctl", "--user", "daemon-reload")
+        run("systemctl", "--user", "enable", APP)
+        r = run("systemctl", "--user", "restart", APP)
+        return r.returncode == 0
+
+    def turn_off(self):
+        run("systemctl", "--user", "disable", "--now", APP)
+
+    def push(self):
+        """Save, and send new values to the running filter without interrupting the sound."""
+        self.save()
+        if not self.active():
+            return
+        self.write()
+        vals = []
+        for c in self.audio.raw:
+            p = SPK[c][0] if c in SPK else c.upper()
+            vals.append('"delay_%s:Delay (s)" %.6f "trim_%s:Mult" %.5f' % (p, self.delay(c), p, 10 ** (self.trim(c) / 20)))
+        ident = next((str(s["properties"].get("object.id", "")) for s in pactl_json("sinks") if s["name"] == NODE), "")
+        if ident:
+            run("pw-cli", "set-param", ident, "Props", "{ params = [ %s ] }" % " ".join(vals))
+
+
+class Player:
+    """Plays a named burst of noise through one speaker at a time."""
+
+    def __init__(self, audio, changed):
+        self.audio, self.changed = audio, changed
+        self.now, self.proc, self.stop_flag = None, None, threading.Event()
+        self.thread, self.voice = None, {}
+        self.dir = tempfile.TemporaryDirectory(prefix=APP)
+
+    def speech(self, c):
+        if c not in self.voice:
+            v, exe = [], shutil.which("espeak-ng") or shutil.which("espeak")
+            if exe:
+                path = os.path.join(self.dir.name, "v.wav")
+                run(exe, "-v", "en-us", "-s", "140", "-w", path, SPK[c][2] if c in SPK else c)
+                try:
+                    w = wave.open(path)
+                    a, r = array.array("h", w.readframes(w.getnframes())), w.getframerate()
+                    top = max(map(abs, a)) or 1
+                    n = int(len(a) * RATE / r)
+                    for i in range(n):              # linear resample
+                        x = i * r / RATE
+                        j = int(x)
+                        k = a[min(j + 1, len(a) - 1)]
+                        v.append((a[j] + (k - a[j]) * (x - j)) / top * .3)
+                except (OSError, EOFError, wave.Error, ValueError):
+                    v = []
+            self.voice[c] = v
+        return self.voice[c]
+
+    def clip(self, c):
+        path = os.path.join(self.dir.name, re.sub(r"\W", "_", c) + "_%d.wav" % len(self.audio.raw))
+        if os.path.exists(path):
+            return path
+        sub = c == "lfe"
+        sig = [] if sub else list(self.speech(c))
+        if sig:
+            sig += [0.0] * int(.12 * RATE)
+        n, b0, b1, b2, rnd = int((2.6 if sub else 1.5) * RATE), 0, 0, 0, random.Random(1)
+        for i in range(n):
+            env = min(1, i / 2400, (n - i) / 2400)
+            if sub:
+                y = .2 * math.sin(2 * math.pi * 50 * i / RATE)
+            else:                                   # pink-ish noise
+                x = rnd.uniform(-1, 1)
+                b0, b1, b2 = .99765 * b0 + x * .099046, .963 * b1 + x * .2965164, .57 * b2 + x * 1.0526913
+                y = .05 * (b0 + b1 + b2 + x * .1848)
+            sig.append(y * env)
+        ch, k = len(self.audio.raw), self.audio.raw.index(c)
+        pcm = array.array("h", bytes(2 * ch * len(sig)))
+        for i, y in enumerate(sig):
+            pcm[i * ch + k] = int(max(-1, min(1, y)) * 32767)
+        with wave.open(path, "wb") as w:
+            w.setnchannels(ch); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm.tobytes())
+        return path
+
+    def play(self, chans):
+        self.stop()
+        self.stop_flag = flag = threading.Event()
+        self.thread = threading.Thread(target=self._work, args=(list(chans), flag), daemon=True)
+        self.thread.start()
+
+    def _work(self, chans, flag):
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+        for c in chans:
+            path = self.clip(c)
+            if flag.is_set():
+                break
+            self.now = c
+            self.changed()
+            self.proc = subprocess.Popen(["paplay", "--device=" + self.audio.name, "--client-name=" + APP,
+                                          "--channel-map=" + ",".join(self.audio.raw), path],
+                                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.proc.wait()
+            if flag.wait(.15):
+                break
+        if self.stop_flag is flag:
+            self.now = None
+        self.changed()
+
+    def stop(self):
+        self.stop_flag.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(3)
+        self.now = None
+
+
+# ---------------------------------------------------------------- drawing
+
+BG, PANEL, LINE = (.055, .078, .106), (.090, .125, .165), (.20, .27, .34)
+TEXT, DIM, HOT, SEL, OK = (.93, .95, .97), (.58, .66, .74), (.96, .56, .15), (.35, .70, 1), (.36, .80, .52)
+
+
+class View:
+    def __init__(self, audio, tuning, player):
+        self.a, self.t, self.p = audio, tuning, player
+        self.sel, self.on, self.note = 0, tuning.active() if audio.sink else False, ""
+
+    def dist(self, m):
+        return "%.2f m" % m if self.t.data["unit"] == "m" else "%.1f ft" % (m / .3048)
+
+    def text(self, cr, x, y, s, size=26, col=TEXT, bold=False, align=0, width=None):
+        import cairo
+        cr.select_font_face("Noto Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(size)
+        while width and len(s) > 4 and cr.text_extents(s).x_advance > width:
+            s = s[:-2].rstrip("…") + "…"
+        cr.set_source_rgb(*col)
+        cr.move_to(x - cr.text_extents(s).x_advance * align, y)
+        cr.show_text(s)
+
+    def box(self, cr, x, y, w, h, fill, edge=None, r=14, lw=2):
+        cr.new_sub_path()
+        for cx, cy, a in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180)):
+            cr.arc(cx, cy, r, math.radians(a), math.radians(a + 90))
+        cr.close_path()
+        cr.set_source_rgb(*fill)
+        cr.fill_preserve() if edge else cr.fill()
+        if edge:
+            cr.set_source_rgb(*edge); cr.set_line_width(lw); cr.stroke()
+
+    def draw(self, cr, w, h):
+        cr.set_source_rgb(*BG); cr.paint()
+        k = min(w / 1920, h / 1080)
+        cr.translate((w - 1920 * k) / 2, (h - 1080 * k) / 2); cr.scale(k, k)
+        self.text(cr, 60, 84, "Speaker Tuner", 46, bold=True)
+        if not self.a.sink:
+            self.text(cr, 60, 200, "No audio output found.", 34)
+            return
+        self.text(cr, 1860, 82, layout_name(self.a.chans), 40, HOT, True, 1)
+        self.room(cr, 60, 120, 1080, 850)
+        self.info(cr, 1170, 120, 690, 440)
+        self.selected(cr, 1170, 580, 690, 390)
+        keys = [("A", "Test"), ("X", "Test all"), ("Y", "Tuning on/off"), ("D-pad", "Speaker / distance"),
+                ("L1 R1", "Level"), ("Menu", "Format"), ("View", "m/ft"), ("R3", "Reset"), ("B", "Exit")]
+        x = 60
+        for key, what in keys:
+            cr.set_font_size(23)
+            self.text(cr, x, 1030, key, 23, SEL, True); x += cr.text_extents(key).x_advance + 9
+            self.text(cr, x, 1030, what, 23, DIM); x += cr.text_extents(what).x_advance + 32
+
+    def room(self, cr, x, y, w, h):
+        self.box(cr, x, y, w, h, PANEL)
+        cx, cy = x + w / 2, y + h / 2 + 10
+        far = max(self.t.distance(c) for c in self.a.chans)
+        reach = 330
+        pos = {}
+        has_side = "side-left" in self.a.chans
+        for i, c in enumerate(self.a.chans):
+            ang = SPK[c][3] if c in SPK else 360 * i / len(self.a.chans)
+            if has_side and c in ("rear-left", "rear-right"):
+                ang = -148 if c == "rear-left" else 148
+            r = reach * (.42 + .58 * self.t.distance(c) / far)
+            pos[c] = (cx + r * 1.28 * math.sin(math.radians(ang)), cy - r * math.cos(math.radians(ang)))
+        for i, c in enumerate(self.a.chans):
+            px, py = pos[c]
+            cr.set_source_rgb(*(HOT if self.p.now == c else SEL if i == self.sel else LINE))
+            cr.set_line_width(5 if self.p.now == c else 2.5)
+            cr.move_to(cx, cy); cr.line_to(px, py); cr.stroke()
+        cr.arc(cx, cy, 44, 0, 7); cr.set_source_rgb(*TEXT); cr.fill()
+        cr.move_to(cx - 14, cy - 40); cr.line_to(cx, cy - 64); cr.line_to(cx + 14, cy - 40); cr.fill()
+        self.text(cr, cx, cy + 9, "You", 25, BG, True, .5)
+        for i, c in enumerate(self.a.chans):
+            px, py = pos[c]
+            hot = self.p.now == c
+            self.box(cr, px - 104, py - 40, 208, 80, HOT if hot else BG, SEL if i == self.sel else LINE, 14, 5 if i == self.sel else 2)
+            self.text(cr, px, py - 5, SPK[c][1] if c in SPK else c, 24, BG if hot else TEXT, True, .5, 196)
+            self.text(cr, px, py + 25, self.dist(self.t.distance(c)), 22, BG if hot else DIM, align=.5)
+        self.text(cr, x + 26, y + h - 24, "Not to scale. The lit speaker should be the one you hear.", 21, DIM)
+
+    def info(self, cr, x, y, w, h):
+        a = self.a
+        self.box(cr, x, y, w, h, PANEL)
+        self.text(cr, x + 28, y + 48, "What the computer is sending", 28, bold=True)
+        fmt, _, rate = a.sink["sample_specification"].partition(" ")
+        rate = rate.split(" ")[-1].replace("Hz", "")
+        bits = re.search(r"\d+", fmt)
+        rows = [("Output", a.sink.get("description", a.name)),
+                ("Format", "%d channels, %g kHz, %s-bit" % (len(a.raw), int(rate) / 1000, bits[0] if bits else "?")),
+                ("Channel order", " ".join(SPK[c][0] if c in SPK else c for c in a.raw)),
+                ("Volume", a.volume())]
+        if a.hdmi:
+            rows += [("Connected to", a.hdmi["name"] or "unnamed"),
+                     ("It accepts", "up to %d channels uncompressed" % a.hdmi["pcm"]),
+                     ("Also accepts", ", ".join(a.hdmi["formats"]) or "nothing else listed")]
+        for i, (n, v) in enumerate(rows):
+            yy = y + 104 + i * 49
+            self.text(cr, x + 28, yy, n, 23, DIM)
+            self.text(cr, x + 220, yy, v, 23, width=w - 245)
+
+    def selected(self, cr, x, y, w, h):
+        c = self.a.chans[self.sel]
+        self.box(cr, x, y, w, h, PANEL)
+        self.text(cr, x + 28, y + 50, SPK[c][1] if c in SPK else c, 32, SEL, True)
+        for i, (n, v) in enumerate((("Distance", self.dist(self.t.distance(c))),
+                                    ("Delay", "%.2f ms" % (self.t.delay(c) * 1000)),
+                                    ("Level", "%.1f dB" % self.t.trim(c)))):
+            xx = x + 28 + i * 218
+            self.text(cr, xx, y + 104, n, 23, DIM)
+            self.text(cr, xx, y + 150, v, 36, bold=True)
+        self.box(cr, x + 28, y + 186, w - 56, 62, BG, OK if self.on else LINE)
+        self.text(cr, x + 48, y + 226, "Tuning is ON" if self.on else "Tuning is OFF. Press Y to use these settings.", 25, OK if self.on else TEXT, self.on)
+        lines = [self.note] if self.note else ["Measure from your head to each speaker. Closer speakers wait,",
+                                              "so every sound arrives together. If your receiver already has",
+                                              "speaker distances set, use one or the other, not both."]
+        for i, s in enumerate(lines):
+            self.text(cr, x + 28, y + 290 + i * 32, s, 21, HOT if self.note else DIM, width=w - 50)
+
+
+# ---------------------------------------------------------------- window and input
+
+def gui(audio, windowed):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_foreign("cairo")
+    from gi.repository import Gtk, Gdk, GLib
+    area = Gtk.DrawingArea()
+    tuning = Tuning(audio)
+    player = Player(audio, lambda: GLib.idle_add(area.queue_draw))
+    view = View(audio, tuning, player)
+    win = Gtk.Window(title="Speaker Tuner")
+    win.set_default_size(1280, 720)
+    win.add(area)
+    push_timer = [0]
+
+    def push():
+        push_timer[0] = 0
+        tuning.push()
+        return False
+
+    def act(what):
+        if what == "exit":
+            Gtk.main_quit(); return
+        if not audio.sink:
+            return
+        view.note = ""
+        c, n = audio.chans[view.sel], len(audio.chans)
+        step = .05 if tuning.data["unit"] == "m" else .3048 / 4
+        if what in ("left", "right"):
+            view.sel = (view.sel + (1 if what == "right" else -1)) % n
+        elif what in ("up", "down", "louder", "quieter", "reset"):
+            if what == "reset":
+                tuning.reset(); view.note = "All distances and levels are back to default."
+            else:
+                tuning.change(c, {"up": step, "down": -step}.get(what, 0), {"louder": .5, "quieter": -.5}.get(what, 0))
+            if push_timer[0]:
+                GLib.source_remove(push_timer[0])
+            push_timer[0] = GLib.timeout_add(250, push)
+        elif what == "test":
+            player.play([c])
+        elif what == "all":
+            player.stop() if player.now else player.play(audio.chans)
+        elif what == "unit":
+            tuning.data["unit"] = "ft" if tuning.data["unit"] == "m" else "m"; tuning.save()
+        elif what == "toggle":
+            if view.on:
+                tuning.turn_off()
+            elif not tuning.turn_on():
+                view.note = "Could not start tuning. See: systemctl --user status speaker-tuner"
+            time.sleep(.3)
+            view.on = tuning.active()
+        elif what == "format":
+            player.stop()
+            was = view.on
+            if audio.next_format():
+                view.sel = 0
+                if was and audio.sink:
+                    tuning.turn_on()
+                view.on = tuning.active()
+                view.note = "Output format changed. Press Menu again for the next one."
+            else:
+                view.note = "This output has only one format."
+        area.queue_draw()
+
+    keys = {"Left": "left", "Right": "right", "Up": "up", "Down": "down", "Return": "test", "space": "all",
+            "t": "toggle", "u": "unit", "f": "format", "r": "reset", "plus": "louder", "equal": "louder",
+            "minus": "quieter", "Escape": "exit", "q": "exit"}
+
+    def on_key(_w, ev):
+        k = keys.get(Gdk.keyval_name(ev.keyval))
+        if k:
+            act(k)
+        return bool(k)
+
+    buttons = {0: "test", 1: "exit", 2: "all", 3: "toggle", 4: "quieter", 5: "louder", 6: "unit", 7: "format", 10: "reset"}
+    pad = {"fd": None, "held": None, "since": 0}
+
+    def find_pad():
+        best = None
+        for j in sorted(glob.glob("/dev/input/js*")):
+            try:
+                name = open("/sys/class/input/%s/device/name" % os.path.basename(j)).read()
+            except OSError:
+                continue
+            if best is None or "X-Box 360 pad" in name:     # Steam's virtual pad wins
+                best = j
+                if "X-Box 360 pad" in name:
+                    break
+        if best:
+            try:
+                pad["fd"] = os.open(best, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                pass
+
+    def poll():
+        if pad["fd"] is None:
+            if int(time.time() * 60) % 60 == 0:
+                find_pad()
+            return True
+        try:
+            while True:
+                raw = os.read(pad["fd"], 8)
+                if len(raw) < 8:
+                    break
+                _, val, typ, num = struct.unpack("IhBB", raw)
+                if typ == 1 and val and num in buttons:     # typ & 0x80 is the initial state, ignored
+                    act(buttons[num])
+                elif typ == 2 and num in (6, 7):
+                    d = ("left", "right")
+                    way = None if abs(val) < 16000 else (d[val > 0] if num == 6 else ("down" if val > 0 else "up"))
+                    pad["held"], pad["since"] = way, time.time() + .4
+                    if way:
+                        act(way)
+        except BlockingIOError:
+            pass
+        except OSError:
+            os.close(pad["fd"]); pad["fd"] = pad["held"] = None
+        if pad["held"] in ("up", "down") and time.time() > pad["since"]:
+            pad["since"] = time.time() + .07
+            act(pad["held"])
+        return True
+
+    def tick():
+        if audio.sink and not player.now:
+            old = audio.name
+            audio.refresh()
+            if audio.name != old:
+                view.sel, view.on = 0, tuning.active() if audio.sink else False
+            area.queue_draw()
+        return True
+
+    area.connect("draw", lambda _a, cr: view.draw(cr, area.get_allocated_width(), area.get_allocated_height()))
+    win.connect("key-press-event", on_key)
+    win.connect("destroy", Gtk.main_quit)
+    if not windowed:
+        win.fullscreen()
+    win.show_all()
+    find_pad()
+    GLib.timeout_add(16, poll)
+    GLib.timeout_add(3000, tick)
+    Gtk.main()
+    player.stop()
+    if push_timer[0]:
+        push()
+
+
+def main():
+    p = argparse.ArgumentParser(prog=APP, description="See, test and time-align your speakers.")
+    p.add_argument("--windowed", action="store_true", help="don't go full screen")
+    p.add_argument("--sink", help="use this output instead of the default one")
+    p.add_argument("--info", action="store_true", help="print the output's details and tuning, then exit")
+    p.add_argument("--play", metavar="SPEAKER", help="play one speaker (e.g. front-left) or 'all', then exit")
+    p.add_argument("--set", metavar="SPEAKER=METRES[,DB]", action="append", default=[], help="set a distance and level")
+    p.add_argument("--on", action="store_true", help="turn tuning on")
+    p.add_argument("--off", action="store_true", help="turn tuning off")
+    p.add_argument("--screenshot", metavar="PNG", help="draw the screen to a file, then exit")
+    o = p.parse_args()
+    audio = Audio(o.sink)
+    if not (o.info or o.play or o.set or o.on or o.off or o.screenshot):
+        return gui(audio, o.windowed)
+    if not audio.sink:
+        sys.exit("No audio output found.")
+    if o.sink and audio.name != o.sink:
+        sys.exit("No output named " + o.sink)
+    t = Tuning(audio)
+    for s in o.set:
+        c, _, v = s.partition("=")
+        if c not in audio.chans:
+            sys.exit("%s is not one of: %s" % (c, ", ".join(audio.chans)))
+        d, _, db = v.partition(",")
+        t.change(c, float(d) - t.distance(c), float(db) - t.trim(c) if db else 0)
+    if o.set:
+        t.push()
+    if o.off:
+        t.turn_off()
+    if o.on and not t.turn_on():
+        sys.exit("Could not start tuning. See: systemctl --user status speaker-tuner")
+    if o.play:
+        pl = Player(audio, lambda: None)
+        pl.play(audio.chans if o.play == "all" else [o.play])
+        pl.thread.join()
+    if o.screenshot:
+        import cairo
+        s = cairo.ImageSurface(cairo.FORMAT_RGB24, 1920, 1080)
+        View(audio, t, Player(audio, lambda: None)).draw(cairo.Context(s), 1920, 1080)
+        s.write_to_png(o.screenshot)
+    if o.info:
+        print(audio.sink.get("description"), "|", layout_name(audio.chans), "|", audio.sink["sample_specification"])
+        for c in audio.chans:
+            print("  %-22s %5.2f m  delay %5.2f ms  level %5.1f dB" % (c, t.distance(c), t.delay(c) * 1000, t.trim(c)))
+        print("tuning:", "on" if t.active() else "off")
+
+
+if __name__ == "__main__":
+    main()
