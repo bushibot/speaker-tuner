@@ -1,0 +1,20 @@
+[package]
+name = "speaker-tuner"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "See, test and time-align your speakers on Linux"
+repository = "https://github.com/bushibot/speaker-tuner"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
